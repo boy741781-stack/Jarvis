@@ -1,0 +1,188 @@
+name: Build Jarvis
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  apk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Write app code
+        run: |
+          mkdir -p app/src/main/java/com/my/jarvis
+          cat > settings.gradle <<'EOF'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          EOF
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.my.jarvis'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.my.jarvis'
+                  minSdk 26
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          EOF
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN"/>
+                      <category android:name="android.intent.category.LAUNCHER"/>
+                  </intent>
+              </queries>
+              <application android:label="Jarvis">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN"/>
+                          <category android:name="android.intent.category.LAUNCHER"/>
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+          cat > app/src/main/java/com/my/jarvis/MainActivity.java <<'EOF'
+          package com.my.jarvis;
+
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.hardware.camera2.*;
+          import android.net.Uri;
+          import android.os.Bundle;
+          import android.provider.*;
+          import android.speech.RecognizerIntent;
+          import android.speech.tts.TextToSpeech;
+          import android.view.Gravity;
+          import android.widget.*;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+
+          public class MainActivity extends Activity {
+              TextToSpeech tts;
+              TextView log;
+
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setGravity(Gravity.CENTER);
+                  box.setPadding(40, 40, 40, 40);
+                  log = new TextView(this);
+                  log.setTextSize(22);
+                  log.setGravity(Gravity.CENTER);
+                  log.setText("আমি Jarvis। বোতাম চেপে বলুন।");
+                  Button talk = new Button(this);
+                  talk.setText("🎤 কথা বলুন");
+                  talk.setTextSize(24);
+                  talk.setOnClickListener(v -> listen());
+                  box.addView(log);
+                  box.addView(talk);
+                  setContentView(box);
+                  tts = new TextToSpeech(this, s -> {
+                      if (s == TextToSpeech.SUCCESS) tts.setLanguage(new Locale("bn", "BD"));
+                  });
+              }
+
+              void listen() {
+                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
+                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD");
+                  try { startActivityForResult(i, 1); }
+                  catch (Exception e) { say("Google ভয়েস পাওয়া যায়নি"); }
+              }
+
+              @Override
+              protected void onActivityResult(int req, int res, Intent data) {
+                  if (req != 1 || res != RESULT_OK || data == null) return;
+                  ArrayList<String> r = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
+                  if (r != null && !r.isEmpty()) run(r.get(0));
+              }
+
+              void say(String s) {
+                  log.setText(s);
+                  tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "j");
+              }
+
+              boolean has(String text, String... words) {
+                  for (String w : words) if (text.contains(w)) return true;
+                  return false;
+              }
+
+              void open(Intent i, String reply) {
+                  try { startActivity(i); say(reply); }
+                  catch (Exception e) { say("এটা করতে পারলাম না"); }
+              }
+
+              void torch(boolean on) {
+                  try {
+                      CameraManager m = (CameraManager) getSystemService(CAMERA_SERVICE);
+                      m.setTorchMode(m.getCameraIdList()[0], on);
+                      say(on ? "টর্চ জ্বালালাম" : "টর্চ বন্ধ করলাম");
+                  } catch (Exception e) { say("টর্চ চালাতে পারলাম না"); }
+              }
+
+              boolean openApp(String key, String pkg) {
+                  Intent i = pkg == null ? null : getPackageManager().getLaunchIntentForPackage(pkg);
+                  if (i == null) {
+                      Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
+                      for (ResolveInfo a : getPackageManager().queryIntentActivities(q, 0)) {
+                          String name = a.loadLabel(getPackageManager()).toString().toLowerCase();
+                          if (name.length() > 2 && key.contains(name))
+                              i = getPackageManager().getLaunchIntentForPackage(a.activityInfo.packageName);
+                      }
+                  }
+                  if (i == null) return false;
+                  open(i, "খুলছি");
+                  return true;
+              }
+
+              void run(String heard) {
+                  String t = heard.toLowerCase();
+                  StringBuilder num = new StringBuilder();
+                  for (char c : t.toCharArray())
+                      if (Character.isDigit(c)) num.append(Character.digit(c, 10));
+
+                  if (has(t, "টর্চ", "torch", "flashlight")) torch(!has(t, "বন্ধ", "off", "নিভা"));
+                  else if (has(t, "বাজে", "time")) say("এখন " + new SimpleDateFormat("h:mm", new Locale("bn", "BD")).format(new Date()));
+                  else if (has(t, "অ্যালার্ম", "এলার্ম", "alarm"))
+                      open(new Intent(AlarmClock.ACTION_SHOW_ALARMS), "অ্যালার্ম খুলছি");
+                  else if (has(t, "ক্যামেরা", "camera"))
+                      open(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), "ক্যামেরা খুলছি");
+                  else if (has(t, "কল ", "ফোন কর", "call"))
+                      open(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + num)), "ডায়ালার খুলছি");
+                  else {
+                      String pkg = has(t, "ইউটিউব", "youtube") ? "com.google.android.youtube"
+                          : has(t, "হোয়াটসঅ্যাপ", "whatsapp") ? "com.whatsapp"
+                          : has(t, "ফেসবুক", "facebook") ? "com.facebook.katana" : null;
+                      if (!openApp(t, pkg))
+                          open(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(heard))), "খুঁজে দেখছি");
+                  }
+              }
+
+              @Override
+              protected void onDestroy() {
+                  tts.shutdown();
+                  super.onDestroy();
+              }
+          }
+          EOF
+      - run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Jarvis-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
