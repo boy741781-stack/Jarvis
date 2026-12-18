@@ -1,3 +1,4 @@
+
 name: Build Jarvis
 on:
   push:
@@ -15,11 +16,15 @@ jobs:
           gradle-version: '8.7'
       - name: Write app code
         run: |
-          mkdir -p app/src/main/java/com/my/jarvis
+          mkdir -p app app/src/main app/src/main/java/com/my/jarvis app/src/main/res/drawable app/src/main/res/values app/src/main/res/xml app/src/main/assets
           cat > settings.gradle <<'EOF'
           pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
           dependencyResolutionManagement { repositories { google(); mavenCentral() } }
           include ':app'
+          EOF
+          cat > gradle.properties <<'EOF'
+          android.useAndroidX=true
+          org.gradle.jvmargs=-Xmx2g
           EOF
           cat > app/build.gradle <<'EOF'
           plugins { id 'com.android.application' version '8.5.2' }
@@ -30,157 +35,246 @@ jobs:
                   applicationId 'com.my.jarvis'
                   minSdk 26
                   targetSdk 34
-                  versionCode 1
-                  versionName '1.0'
+                  versionCode 3
+                  versionName '3.0'
               }
           }
+          dependencies {
+              implementation 'net.java.dev.jna:jna:5.13.0@aar'
+              implementation 'com.alphacephei:vosk-android:0.3.47@aar'
+          }
+          EOF
+          cat > app/src/main/res/drawable/logo.xml <<'EOF'
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp" android:height="108dp" android:viewportWidth="108" android:viewportHeight="108">
+              <path android:fillColor="#050B18" android:pathData="M0,0h108v108h-108z"/>
+              <path android:strokeColor="#22D3EE" android:strokeWidth="5" android:pathData="M54,18L85,36V72L54,90L23,72V36Z"/>
+              <path android:strokeColor="#FFFFFF" android:strokeWidth="7" android:pathData="M62,39V62C62,73 46,73 45,63"/>
+          </vector>
+          EOF
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <resources><string name="acc">Lets Jarvis scroll the screen when you ask.</string></resources>
+          EOF
+          cat > app/src/main/res/xml/acc.xml <<'EOF'
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:canPerformGestures="true"
+              android:description="@string/acc"/>
           EOF
           cat > app/src/main/AndroidManifest.xml <<'EOF'
           <manifest xmlns:android="http://schemas.android.com/apk/res/android">
-              <uses-permission android:name="com.android.alarm.permission.SET_ALARM"/>
+              <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE"/>
+              <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MICROPHONE"/>
+              <uses-permission android:name="android.permission.SYSTEM_ALERT_WINDOW"/>
               <queries>
-                  <intent>
-                      <action android:name="android.intent.action.MAIN"/>
-                      <category android:name="android.intent.category.LAUNCHER"/>
-                  </intent>
+                  <intent><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent>
+                  <intent><action android:name="android.intent.action.TTS_SERVICE"/></intent>
               </queries>
-              <application android:label="Jarvis">
-                  <activity android:name=".MainActivity" android:exported="true">
+              <application android:label="Jarvis" android:icon="@drawable/logo" android:theme="@android:style/Theme.Material.NoActionBar">
+                  <activity android:name=".MainActivity" android:exported="true" android:launchMode="singleTask">
                       <intent-filter>
                           <action android:name="android.intent.action.MAIN"/>
                           <category android:name="android.intent.category.LAUNCHER"/>
                       </intent-filter>
                   </activity>
+                  <service android:name=".Ear" android:foregroundServiceType="microphone" android:exported="false"/>
+                  <service android:name=".Hand" android:exported="false" android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter><action android:name="android.accessibilityservice.AccessibilityService"/></intent-filter>
+                      <meta-data android:name="android.accessibilityservice" android:resource="@xml/acc"/>
+                  </service>
               </application>
           </manifest>
           EOF
+          cat > app/src/main/java/com/my/jarvis/Hand.java <<'EOF'
+          package com.my.jarvis;
+          import android.accessibilityservice.*;
+          import android.graphics.Path;
+          import android.view.accessibility.AccessibilityEvent;
+          public class Hand extends AccessibilityService {
+              static Hand me;
+              protected void onServiceConnected() { me = this; }
+              public void onAccessibilityEvent(AccessibilityEvent e) {}
+              public void onInterrupt() {}
+              public void onDestroy() { me = null; super.onDestroy(); }
+              void swipe(boolean next) {
+                  int w = getResources().getDisplayMetrics().widthPixels;
+                  int h = getResources().getDisplayMetrics().heightPixels;
+                  Path p = new Path();
+                  p.moveTo(w / 2f, next ? h * 0.75f : h * 0.3f);
+                  p.lineTo(w / 2f, next ? h * 0.25f : h * 0.8f);
+                  dispatchGesture(new GestureDescription.Builder()
+                      .addStroke(new GestureDescription.StrokeDescription(p, 0, 250)).build(), null, null);
+              }
+          }
+          EOF
           cat > app/src/main/java/com/my/jarvis/MainActivity.java <<'EOF'
           package com.my.jarvis;
-
-          import android.app.*;
+          import android.Manifest;
+          import android.app.Activity;
           import android.content.*;
-          import android.content.pm.*;
-          import android.hardware.camera2.*;
+          import android.content.pm.PackageManager;
+          import android.graphics.Color;
           import android.net.Uri;
           import android.os.Bundle;
-          import android.provider.*;
-          import android.speech.RecognizerIntent;
-          import android.speech.tts.TextToSpeech;
+          import android.provider.Settings;
           import android.view.Gravity;
           import android.widget.*;
-          import java.text.SimpleDateFormat;
-          import java.util.*;
-
           public class MainActivity extends Activity {
-              TextToSpeech tts;
-              TextView log;
-
-              @Override
+              static TextView status;
+              static String last = "Press START";
               protected void onCreate(Bundle b) {
                   super.onCreate(b);
                   LinearLayout box = new LinearLayout(this);
                   box.setOrientation(LinearLayout.VERTICAL);
                   box.setGravity(Gravity.CENTER);
-                  box.setPadding(40, 40, 40, 40);
-                  log = new TextView(this);
-                  log.setTextSize(22);
-                  log.setGravity(Gravity.CENTER);
-                  log.setText("আমি Jarvis। বোতাম চেপে বলুন।");
-                  Button talk = new Button(this);
-                  talk.setText("🎤 কথা বলুন");
-                  talk.setTextSize(24);
-                  talk.setOnClickListener(v -> listen());
-                  box.addView(log);
-                  box.addView(talk);
+                  box.setPadding(50, 50, 50, 50);
+                  box.setBackgroundColor(Color.rgb(5, 11, 24));
+                  ImageView logo = new ImageView(this);
+                  logo.setImageResource(R.drawable.logo);
+                  box.addView(logo, 300, 300);
+                  status = new TextView(this);
+                  status.setText(last);
+                  status.setTextSize(24);
+                  status.setTextColor(Color.WHITE);
+                  status.setGravity(Gravity.CENTER);
+                  status.setPadding(0, 40, 0, 40);
+                  box.addView(status);
+                  button(box, "START JARVIS", () -> start());
+                  button(box, "ALLOW POP-UP", () -> startActivity(new Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:" + getPackageName()))));
+                  button(box, "ALLOW SCROLLING", () -> startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS)));
+                  button(box, "STOP", () -> { stopService(new Intent(this, Ear.class)); show("Stopped"); });
                   setContentView(box);
-                  tts = new TextToSpeech(this, s -> {
-                      if (s == TextToSpeech.SUCCESS) tts.setLanguage(new Locale("bn", "BD"));
-                  });
               }
-
-              void listen() {
-                  Intent i = new Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH);
-                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
-                  i.putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD");
-                  try { startActivityForResult(i, 1); }
-                  catch (Exception e) { say("Google ভয়েস পাওয়া যায়নি"); }
+              void button(LinearLayout box, String name, Runnable r) {
+                  Button x = new Button(this);
+                  x.setText(name);
+                  x.setOnClickListener(v -> r.run());
+                  box.addView(x, -1, -2);
               }
-
-              @Override
-              protected void onActivityResult(int req, int res, Intent data) {
-                  if (req != 1 || res != RESULT_OK || data == null) return;
-                  ArrayList<String> r = data.getStringArrayListExtra(RecognizerIntent.EXTRA_RESULTS);
-                  if (r != null && !r.isEmpty()) run(r.get(0));
+              void start() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, 1);
+                      return;
+                  }
+                  show("Loading...");
+                  startForegroundService(new Intent(this, Ear.class));
               }
-
+              static void show(String s) {
+                  last = s;
+                  if (status != null) status.setText(s);
+              }
+          }
+          EOF
+          cat > app/src/main/java/com/my/jarvis/Ear.java <<'EOF'
+          package com.my.jarvis;
+          import android.app.*;
+          import android.content.*;
+          import android.content.pm.*;
+          import android.hardware.camera2.CameraManager;
+          import android.net.Uri;
+          import android.os.*;
+          import android.speech.tts.TextToSpeech;
+          import java.text.SimpleDateFormat;
+          import java.util.*;
+          import org.json.JSONObject;
+          import org.vosk.*;
+          import org.vosk.android.*;
+          public class Ear extends Service implements RecognitionListener {
+              TextToSpeech tts;
+              SpeechService mic;
+              long awakeUntil = 0;
+              boolean dead = false;
+              public IBinder onBind(Intent i) { return null; }
+              public void onCreate() {
+                  super.onCreate();
+                  NotificationManager n = getSystemService(NotificationManager.class);
+                  n.createNotificationChannel(new NotificationChannel("j", "Jarvis", NotificationManager.IMPORTANCE_LOW));
+                  startForeground(1, new Notification.Builder(this, "j").setContentTitle("Jarvis is listening").setSmallIcon(R.drawable.logo).build());
+                  tts = new TextToSpeech(this, s -> { if (s == TextToSpeech.SUCCESS) { tts.setLanguage(Locale.US); tts.setPitch(0.75f); } });
+                  StorageService.unpack(this, "model-en-us", "model", model -> {
+                      if (dead) return;
+                      try {
+                          mic = new SpeechService(new Recognizer(model, 16000.0f), 16000.0f);
+                          mic.startListening(this);
+                          say("Jarvis online");
+                      } catch (Exception e) { MainActivity.show("Microphone error"); }
+                  }, e -> MainActivity.show("Model error"));
+              }
+              public void onResult(String json) {
+                  if (tts.isSpeaking()) return;
+                  String t;
+                  try { t = new JSONObject(json).getString("text").trim(); } catch (Exception e) { return; }
+                  if (t.isEmpty()) return;
+                  boolean called = t.contains("jarvis");
+                  if (!called && System.currentTimeMillis() > awakeUntil) return;
+                  t = t.replace("wake up", "").replace("jarvis", "").trim();
+                  if (t.isEmpty()) {
+                      awakeUntil = System.currentTimeMillis() + 10000;
+                      popUp();
+                      say("Yes, sir");
+                  } else {
+                      awakeUntil = 0;
+                      run(t);
+                  }
+              }
+              void popUp() {
+                  try { startActivity(new Intent(this, MainActivity.class).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); }
+                  catch (Exception e) {}
+              }
               void say(String s) {
-                  log.setText(s);
+                  MainActivity.show(s);
                   tts.speak(s, TextToSpeech.QUEUE_FLUSH, null, "j");
               }
-
-              boolean has(String text, String... words) {
-                  for (String w : words) if (text.contains(w)) return true;
-                  return false;
-              }
-
               void open(Intent i, String reply) {
-                  try { startActivity(i); say(reply); }
-                  catch (Exception e) { say("এটা করতে পারলাম না"); }
+                  try { startActivity(i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)); say(reply); }
+                  catch (Exception e) { say("Sorry sir, I could not open it"); }
               }
-
-              void torch(boolean on) {
-                  try {
-                      CameraManager m = (CameraManager) getSystemService(CAMERA_SERVICE);
-                      m.setTorchMode(m.getCameraIdList()[0], on);
-                      say(on ? "টর্চ জ্বালালাম" : "টর্চ বন্ধ করলাম");
-                  } catch (Exception e) { say("টর্চ চালাতে পারলাম না"); }
-              }
-
-              boolean openApp(String key, String pkg) {
-                  Intent i = pkg == null ? null : getPackageManager().getLaunchIntentForPackage(pkg);
-                  if (i == null) {
+              void run(String t) {
+                  if (t.contains("scroll") || t.equals("next") || t.equals("go back")) {
+                      if (Hand.me == null) say("Please allow scrolling first");
+                      else Hand.me.swipe(!(t.contains("back") || t.contains("up")));
+                  } else if (t.startsWith("search")) {
+                      open(new Intent(Intent.ACTION_VIEW, Uri.parse("https://duckduckgo.com/?q=" + Uri.encode(t.substring(6).trim()))), "Searching");
+                  } else if (t.contains("light") || t.contains("torch")) {
+                      try {
+                          CameraManager c = (CameraManager) getSystemService(CAMERA_SERVICE);
+                          c.setTorchMode(c.getCameraIdList()[0], !t.contains("off"));
+                          say("Done, sir");
+                      } catch (Exception e) { say("I could not use the light"); }
+                  } else if (t.contains("time")) {
+                      say("It is " + new SimpleDateFormat("h:mm a", Locale.US).format(new Date()));
+                  } else if (t.startsWith("open")) {
+                      String want = t.substring(4).replace("tick tock", "tiktok").replaceAll("[^a-z]", "");
+                      PackageManager pm = getPackageManager();
                       Intent q = new Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER);
-                      for (ResolveInfo a : getPackageManager().queryIntentActivities(q, 0)) {
-                          String name = a.loadLabel(getPackageManager()).toString().toLowerCase();
-                          if (name.length() > 2 && key.contains(name))
-                              i = getPackageManager().getLaunchIntentForPackage(a.activityInfo.packageName);
+                      for (ResolveInfo a : pm.queryIntentActivities(q, 0)) {
+                          String name = a.loadLabel(pm).toString().toLowerCase().replaceAll("[^a-z]", "");
+                          if (name.length() > 1 && !name.equals("jarvis") && want.contains(name)) {
+                              open(pm.getLaunchIntentForPackage(a.activityInfo.packageName), "Opening");
+                              return;
+                          }
                       }
-                  }
-                  if (i == null) return false;
-                  open(i, "খুলছি");
-                  return true;
+                      say("Sorry sir, I could not find that app");
+                  } else say("Sorry sir, I cannot do that yet");
               }
-
-              void run(String heard) {
-                  String t = heard.toLowerCase();
-                  StringBuilder num = new StringBuilder();
-                  for (char c : t.toCharArray())
-                      if (Character.isDigit(c)) num.append(Character.digit(c, 10));
-
-                  if (has(t, "টর্চ", "torch", "flashlight")) torch(!has(t, "বন্ধ", "off", "নিভা"));
-                  else if (has(t, "বাজে", "time")) say("এখন " + new SimpleDateFormat("h:mm", new Locale("bn", "BD")).format(new Date()));
-                  else if (has(t, "অ্যালার্ম", "এলার্ম", "alarm"))
-                      open(new Intent(AlarmClock.ACTION_SHOW_ALARMS), "অ্যালার্ম খুলছি");
-                  else if (has(t, "ক্যামেরা", "camera"))
-                      open(new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA), "ক্যামেরা খুলছি");
-                  else if (has(t, "কল ", "ফোন কর", "call"))
-                      open(new Intent(Intent.ACTION_DIAL, Uri.parse("tel:" + num)), "ডায়ালার খুলছি");
-                  else {
-                      String pkg = has(t, "ইউটিউব", "youtube") ? "com.google.android.youtube"
-                          : has(t, "হোয়াটসঅ্যাপ", "whatsapp") ? "com.whatsapp"
-                          : has(t, "ফেসবুক", "facebook") ? "com.facebook.katana" : null;
-                      if (!openApp(t, pkg))
-                          open(new Intent(Intent.ACTION_VIEW, Uri.parse("https://www.google.com/search?q=" + Uri.encode(heard))), "খুঁজে দেখছি");
-                  }
-              }
-
-              @Override
-              protected void onDestroy() {
+              public void onPartialResult(String s) {}
+              public void onFinalResult(String s) {}
+              public void onError(Exception e) { MainActivity.show("Microphone error"); }
+              public void onTimeout() {}
+              public void onDestroy() {
+                  dead = true;
+                  if (mic != null) { mic.stop(); mic.shutdown(); }
                   tts.shutdown();
                   super.onDestroy();
               }
           }
           EOF
+          curl -fL -o m.zip https://alphacephei.com/vosk/models/vosk-model-small-en-us-0.15.zip
+          unzip -q m.zip
+          mv vosk-model-small-en-us-0.15 app/src/main/assets/model-en-us
+          echo v1 > app/src/main/assets/model-en-us/uuid
       - run: gradle assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
         with:
